@@ -154,9 +154,9 @@ pub(crate) fn describe_table(
     })
 }
 
-/// Every table of `schema`, views and materialized views left out, ordered by name, in as many
-/// catalog queries as one table takes (SpelaionDB's SDB-220): the same queries without the
-/// table's name, so each is exactly what [`describe_table`] says of it.
+/// Every table of `schema`, views and materialized views left out, ordered by name, in
+/// a few catalog queries (SpelaionDB's SDB-220): one table's without its name, so each is exactly
+/// what [`describe_table`] says of it.
 pub(crate) fn describe_tables(conn: &oracledb::Connection, schema: &str) -> Result<Vec<TableInfo>> {
     describe(conn, schema, None)
 }
@@ -174,7 +174,15 @@ fn by_first(rows: Vec<Row>) -> HashMap<String, Vec<Row>> {
     groups
 }
 
+/// The table a foreign key points to and the columns it references, by the referenced
+/// constraint's schema and name.
+type Referenced = HashMap<(String, String), (String, Vec<String>)>;
+
 /// One table or view (`name`), or every table of the schema.
+///
+/// The queries read one `ALL_*` view each and are put together here: Oracle takes seconds to
+/// parse a join of `ALL_CONSTRAINTS` or `ALL_INDEXES` with another view the first time it sees
+/// it, and that is what a person waits for on opening a table (SpelaionDB's SDB-770).
 fn describe(
     conn: &oracledb::Connection,
     schema: &str,
@@ -216,7 +224,7 @@ fn describe(
         conn,
         &format!(
             "select table_name, constraint_name, constraint_type, search_condition, generated, \
-                    r_owner \
+                    r_owner, r_constraint_name \
                from all_constraints \
               where owner = :1{} and constraint_type in ('P', 'U', 'C', 'R') \
               order by table_name, constraint_name",
@@ -234,36 +242,33 @@ fn describe(
         ),
         &params,
     )?);
-    // By foreign key: the table it points to (in any schema) and each referenced column.
-    let referenced = by_first(rows(
-        conn,
-        &format!(
-            "select f.constraint_name, k.table_name, c.column_name \
-               from all_constraints f \
-               join all_constraints k \
-                 on k.owner = f.r_owner and k.constraint_name = f.r_constraint_name \
-               left join all_cons_columns c \
-                 on c.owner = k.owner and c.constraint_name = k.constraint_name \
-              where f.owner = :1{} and f.constraint_type = 'R' \
-              order by f.constraint_name, c.position",
-            only("f.table_name")
-        ),
-        &params,
-    )?);
-    // One row per indexed column. An index may belong to another schema than its table.
+    let referenced = referenced_keys(conn, schema, name, &constraints, &constraint_columns)?;
+    // An index may belong to another schema than its table.
     let mut indexes = by_first(rows(
         conn,
         &format!(
-            "select i.table_name, i.owner, i.index_name, i.uniqueness, c.column_name \
-               from all_indexes i \
-               left join all_ind_columns c \
-                 on c.index_owner = i.owner and c.index_name = i.index_name \
-              where i.table_owner = :1{} and i.index_type not like 'LOB%' \
-              order by i.table_name, i.index_name, i.owner, c.column_position",
-            only("i.table_name")
+            "select table_name, owner, index_name, uniqueness from all_indexes \
+              where table_owner = :1{} and index_type not like 'LOB%' \
+              order by table_name, index_name, owner",
+            only("table_name")
         ),
         &params,
     )?);
+    let mut index_columns: HashMap<(String, String), Vec<String>> = HashMap::new();
+    for row in rows(
+        conn,
+        &format!(
+            "select index_owner, index_name, column_name from all_ind_columns \
+              where table_owner = :1{} order by index_owner, index_name, column_position",
+            only("table_name")
+        ),
+        &params,
+    )? {
+        index_columns
+            .entry((text(&row[0]), text(&row[1])))
+            .or_default()
+            .extend(row[2].clone());
+    }
 
     Ok(objects
         .into_iter()
@@ -277,6 +282,7 @@ fn describe(
                 schema,
                 &object.name,
                 &of(&mut indexes),
+                &index_columns,
                 keys.primary_key_name.as_deref(),
             );
             TableInfo {
@@ -289,6 +295,80 @@ fn describe(
             }
         })
         .collect())
+}
+
+/// What the foreign keys among `constraints` point to. A key this user may not see is left out.
+fn referenced_keys(
+    conn: &oracledb::Connection,
+    schema: &str,
+    name: Option<&str>,
+    constraints: &HashMap<String, Vec<Row>>,
+    constraint_columns: &HashMap<String, Vec<Row>>,
+) -> Result<Referenced> {
+    let mut referenced = Referenced::new();
+    let mut missing: Vec<(String, String)> = Vec::new();
+    for c in constraints.values().flatten() {
+        if c[1].as_deref() == Some("R") {
+            missing.push((text(&c[4]), text(&c[5])));
+        }
+    }
+    if missing.is_empty() {
+        return Ok(referenced);
+    }
+    missing.sort();
+    missing.dedup();
+    // The keys of the tables just read.
+    for (table, rows) in constraints {
+        for c in rows {
+            if matches!(c[1].as_deref(), Some("P" | "U")) {
+                let constraint = text(&c[0]);
+                let columns = constraint_columns
+                    .get(&constraint)
+                    .map(|rows| rows.iter().map(|r| text(&r[0])).collect())
+                    .unwrap_or_default();
+                referenced.insert((schema.to_string(), constraint), (table.clone(), columns));
+            }
+        }
+    }
+    missing.retain(|key| !referenced.contains_key(key));
+    if missing.is_empty() {
+        return Ok(referenced);
+    }
+    if name.is_some() {
+        // One table has few foreign keys: two small queries for each.
+        for (owner, constraint) in missing {
+            let table = rows(
+                conn,
+                "select table_name from all_constraints where owner = :1 and constraint_name = :2",
+                &[&owner, &constraint],
+            )?;
+            if let Some(table) = table.first() {
+                let columns = self::constraint_columns(conn, &owner, &constraint)?;
+                referenced.insert((owner, constraint), (text(&table[0]), columns));
+            }
+        }
+        return Ok(referenced);
+    }
+    // A schema may have any number of keys to other schemas: one query for all of them.
+    for row in rows(
+        conn,
+        "select k.owner, k.constraint_name, k.table_name, c.column_name \
+           from (select distinct r_owner, r_constraint_name from all_constraints \
+                  where owner = :1 and constraint_type = 'R' and r_owner <> owner) f \
+           join all_constraints k \
+             on k.owner = f.r_owner and k.constraint_name = f.r_constraint_name \
+           left join all_cons_columns c \
+             on c.owner = k.owner and c.constraint_name = k.constraint_name \
+          order by k.owner, k.constraint_name, c.position",
+        &[schema],
+    )? {
+        referenced
+            .entry((text(&row[0]), text(&row[1])))
+            .or_insert_with(|| (text(&row[2]), Vec::new()))
+            .1
+            .extend(row[3].clone());
+    }
+    Ok(referenced)
 }
 
 fn table_columns(rows: &[Row]) -> Vec<ColumnInfo> {
@@ -327,7 +407,7 @@ struct Keys {
 fn table_constraints(
     rows: &[Row],
     constraint_columns: &HashMap<String, Vec<Row>>,
-    referenced: &HashMap<String, Vec<Row>>,
+    referenced: &Referenced,
 ) -> Keys {
     let mut keys = Keys::default();
     for c in rows {
@@ -371,13 +451,17 @@ fn table_constraints(
             }
             Some("R") => {
                 // Nothing when this user may not see the referenced table.
-                let target = referenced.get(&constraint).map_or(&[][..], Vec::as_slice);
+                let referenced_schema = text(&c[4]);
+                let (referenced_table, referenced_columns) = referenced
+                    .get(&(referenced_schema.clone(), text(&c[5])))
+                    .cloned()
+                    .unwrap_or_default();
                 keys.foreign_keys.push(ForeignKeyInfo {
                     name: constraint,
                     columns,
-                    referenced_schema: text(&c[4]),
-                    referenced_table: target.first().map(|r| text(&r[0])).unwrap_or_default(),
-                    referenced_columns: target.iter().filter_map(|r| r[1].clone()).collect(),
+                    referenced_schema,
+                    referenced_table,
+                    referenced_columns,
                 });
             }
             _ => {}
@@ -390,38 +474,29 @@ fn table_indexes(
     schema: &str,
     name: &str,
     rows: &[Row],
+    index_columns: &HashMap<(String, String), Vec<String>>,
     primary_key: Option<&str>,
 ) -> Vec<IndexInfo> {
-    let mut indexes: Vec<(String, IndexInfo, Vec<String>)> = Vec::new();
-    for row in rows {
-        let (owner, index) = (text(&row[0]), text(&row[1]));
-        let column = row[3].clone();
-        match indexes.last_mut() {
-            Some((o, i, columns)) if *o == owner && i.name == index => columns.extend(column),
-            _ => indexes.push((
-                owner,
-                IndexInfo {
-                    primary: primary_key == Some(index.as_str()),
-                    name: index,
-                    unique: row[2].as_deref() == Some("UNIQUE"),
-                    definition: String::new(),
-                },
-                column.into_iter().collect(),
-            )),
-        }
-    }
-    indexes
-        .into_iter()
-        .map(|(_, mut index, columns)| {
-            index.definition = format!(
-                "CREATE {}INDEX \"{}\" ON \"{}\".\"{}\" ({})",
-                if index.unique { "UNIQUE " } else { "" },
-                index.name.replace('"', "\"\""),
-                schema.replace('"', "\"\""),
-                name.replace('"', "\"\""),
-                quoted(&columns)
-            );
-            index
+    rows.iter()
+        .map(|row| {
+            let (owner, index) = (text(&row[0]), text(&row[1]));
+            let unique = row[2].as_deref() == Some("UNIQUE");
+            let columns = index_columns
+                .get(&(owner, index.clone()))
+                .map_or(&[][..], Vec::as_slice);
+            IndexInfo {
+                primary: primary_key == Some(index.as_str()),
+                definition: format!(
+                    "CREATE {}INDEX \"{}\" ON \"{}\".\"{}\" ({})",
+                    if unique { "UNIQUE " } else { "" },
+                    index.replace('"', "\"\""),
+                    schema.replace('"', "\"\""),
+                    name.replace('"', "\"\""),
+                    quoted(columns)
+                ),
+                name: index,
+                unique,
+            }
         })
         .collect()
 }

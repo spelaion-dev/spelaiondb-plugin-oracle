@@ -609,6 +609,99 @@ async fn describe_tables_is_describe_table_for_every_table() {
     }
 }
 
+/// Foreign keys to another schema's tables, read on another path than those of their own schema:
+/// two tables with the same key, a composite one in its own order, and an index another user
+/// made. One table and the whole schema say the same.
+#[tokio::test]
+async fn keys_to_another_schema_are_read_by_table_and_by_schema() {
+    let Some((host, port)) = addr("SPELAION_TEST_ORACLE") else {
+        return;
+    };
+    // The image's administrator (`testing/compose.yaml`): only it may create a schema.
+    let admin = OracleDriver
+        .connect(&ConnectParams {
+            user: "system".into(),
+            password: Some(Secret::new("spelaion-test-Pw1")),
+            ..params(host, port)
+        })
+        .await
+        .expect("connects");
+    let admin = admin.as_ref();
+    let conn = connect().await.expect("the same server");
+    let conn = conn.as_ref();
+    let suffix = std::process::id();
+    let other = format!("SPELAION_OTHER_{suffix}");
+    let (orders, notes) = (
+        format!("SPELAION_FAR_ORDERS_{suffix}"),
+        format!("SPELAION_FAR_NOTES_{suffix}"),
+    );
+    for sql in [
+        format!("create user {other} no authentication quota unlimited on system"),
+        format!(
+            "create table {other}.place (city number(9), country number(9), code number(9) unique, \
+             constraint place_pk primary key (country, city)) tablespace system"
+        ),
+        format!("grant select, references on {other}.place to spelaion"),
+    ] {
+        exec(admin, &sql).await;
+    }
+    for sql in [
+        format!(
+            "create table {orders} (id number(9) primary key, country number(9), city number(9), \
+             code number(9) references {other}.place (code), \
+             constraint {orders}_fk foreign key (country, city) \
+             references {other}.place (country, city))"
+        ),
+        format!(
+            "create table {notes} (country number(9), city number(9), order_id number(9) \
+             references {orders} (id), constraint {notes}_fk foreign key (country, city) \
+             references {other}.place (country, city))"
+        ),
+    ] {
+        exec(conn, &sql).await;
+    }
+    exec(
+        admin,
+        &format!(
+            "create index {other}.far_ix on spelaion.{notes} (city, country) tablespace system"
+        ),
+    )
+    .await;
+
+    let all = conn.describe_tables("SPELAION").await.unwrap();
+    let all = all.expect("every table at once");
+    for name in [&orders, &notes] {
+        let one = conn.describe_table("SPELAION", name).await.unwrap();
+        let batched = all.iter().find(|t| t.object.name == *name).expect("listed");
+        assert_eq!(*batched, one);
+        let far = one
+            .foreign_keys
+            .iter()
+            .find(|k| k.name == format!("{name}_FK"))
+            .expect("the composite key");
+        assert_eq!(far.columns, ["COUNTRY", "CITY"]);
+        assert_eq!(far.referenced_schema, other);
+        assert_eq!(far.referenced_table, "PLACE");
+        assert_eq!(far.referenced_columns, ["COUNTRY", "CITY"]);
+        assert!(one.foreign_keys.iter().any(|k| {
+            (k.referenced_table == "PLACE" && k.referenced_columns == ["CODE"])
+                || (k.referenced_table == orders && k.referenced_columns == ["ID"])
+        }));
+        if *name == notes {
+            assert_eq!(one.indexes.len(), 1);
+            assert!(
+                one.indexes[0]
+                    .definition
+                    .ends_with("(\"CITY\", \"COUNTRY\")")
+            );
+        }
+    }
+
+    drop_table(conn, &notes).await;
+    drop_table(conn, &orders).await;
+    exec(admin, &format!("drop user {other} cascade")).await;
+}
+
 fn tcps(host_name: &str) -> Option<ConnectParams> {
     let (host, port) = addr("SPELAION_TEST_ORACLE_TCPS")?;
     let mut p = params(host_name.into(), 0);
