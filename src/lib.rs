@@ -90,6 +90,7 @@ impl Driver for OracleDriver {
                 schemas: true,
                 insert_rows: false,
                 bound_params: true,
+                insert_bytes: false,
             },
         }))
     }
@@ -232,6 +233,7 @@ enum Command {
     Schemas(Reply<Vec<SchemaInfo>>),
     Objects(String, Reply<Vec<ObjectInfo>>),
     Describe(String, String, Reply<TableInfo>),
+    DescribeAll(String, Reply<Vec<TableInfo>>),
     Referencing(String, String, Reply<Vec<ReferencingKey>>),
     Columns(String, Reply<Vec<SchemaColumn>>),
     TransactionState(Reply<TransactionState>),
@@ -287,6 +289,11 @@ fn actor(
             }
             Command::Describe(schema, name, reply) => {
                 let result = introspect::describe_table(conn, &schema, &name);
+                note_lost(closed, &result);
+                let _ = reply.send(result);
+            }
+            Command::DescribeAll(schema, reply) => {
+                let result = introspect::describe_tables(conn, &schema);
                 note_lost(closed, &result);
                 let _ = reply.send(result);
             }
@@ -413,6 +420,13 @@ impl Connection for OracleConnection {
         let (schema, name) = (schema.to_string(), name.to_string());
         self.ask(|reply| Command::Describe(schema, name, reply))
             .await
+    }
+
+    async fn describe_tables(&self, schema: &str) -> Result<Option<Vec<TableInfo>>> {
+        let schema = schema.to_string();
+        self.ask(|reply| Command::DescribeAll(schema, reply))
+            .await
+            .map(Some)
     }
 
     async fn list_referencing_keys(&self, schema: &str, name: &str) -> Result<Vec<ReferencingKey>> {

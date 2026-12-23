@@ -24,6 +24,9 @@ says only what is different in this repository.
     metadata before any row is read. A type that cannot be shown yet (objects, collections,
     `XMLTYPE`, `BFILE`) is refused naming the column, never shown wrongly.
   - `introspect.rs`: the explorer, from the `ALL_*` views, every name bound as a parameter.
+    `describe_tables` (SpelaionDB's SDB-220) is every table of a schema in the catalog queries of
+    one: both go through `introspect::describe`, with or without the table's name, so the two
+    cannot differ (`tests/oracle.rs` compares them, and so does SpelaionDB's conformance set).
 - `vendor/oracledb`: Oracle's driver (UPL-1.0 or Apache-2.0), the crates.io release as
   published in its first commit here, then patched. **`vendor/oracledb/PATCHED.md` lists each
   patch: read it before touching or upgrading the driver.** Every change there is marked in the
