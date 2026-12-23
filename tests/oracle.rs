@@ -528,6 +528,87 @@ async fn the_explorer_reads_schemas_tables_keys_and_columns() {
     drop_table(conn, &parent).await;
 }
 
+/// Every table of a schema in one table's catalog queries (SpelaionDB's SDB-220) is each table
+/// exactly as `describe_table` describes it: composite and
+/// self-referencing keys, unique, check and index names, a function's index, defaults, comments,
+/// a partitioned table, a table with no keys and names that need quoting. Views are not tables.
+#[tokio::test]
+async fn describe_tables_is_describe_table_for_every_table() {
+    let Some(conn) = connect().await else { return };
+    let conn = conn.as_ref();
+    let suffix = std::process::id();
+    let name = |n: &str| format!("SPELAION_ALL_{n}_{suffix}");
+    let (customer, lines, lonely, parts, view) = (
+        name("CUSTOMER"),
+        format!("the lines_{suffix}"),
+        name("LONELY"),
+        name("PARTS"),
+        name("VIEW"),
+    );
+    drop_table(conn, &format!("\"{lines}\"")).await;
+    for table in [&lonely, &parts, &customer] {
+        drop_table(conn, table).await;
+    }
+    for sql in [
+        format!(
+            "create table {customer} (id number(9) constraint {customer}_pk primary key, \
+             email varchar2(80 char) default 'x' not null constraint {customer}_uk unique, \
+             referrer number(9) constraint {customer}_fk references {customer} (id), \
+             constraint {customer}_ck check (id > 0))"
+        ),
+        format!("create index {customer}_ix on {customer} (upper(email), referrer desc)"),
+        format!("comment on table {customer} is 'customers'"),
+        format!("comment on column {customer}.email is 'where we write'"),
+        format!(
+            "create table \"{lines}\" (n number(9), order_id number(9), \"the customer\" number(9), \
+             total number(12,2) not null, primary key (order_id, n), unique (\"the customer\", n), \
+             foreign key (\"the customer\") references {customer} (id), check (total >= 0))"
+        ),
+        format!("create table {lonely} (note clob)"),
+        format!(
+            "create table {parts} (id number(9)) partition by range (id) \
+             (partition p1 values less than (10), partition p2 values less than (maxvalue))"
+        ),
+        format!("create or replace view {view} as select id from {customer}"),
+    ] {
+        exec(conn, &sql).await;
+    }
+    let all = conn.describe_tables("SPELAION").await.unwrap();
+    let all = all.expect("every table at once");
+    assert!(all.iter().all(|t| t.object.name != view));
+    let table = |n: &str| all.iter().find(|t| t.object.name == n).expect("listed");
+    for name in [&customer, &lines, &lonely, &parts] {
+        let one = conn.describe_table("SPELAION", name).await.unwrap();
+        assert_eq!(*table(name), one);
+    }
+    // A view is still described on its own.
+    let described = conn.describe_table("SPELAION", &view).await.unwrap();
+    assert_eq!(described.object.kind, ObjectKind::View);
+    let (customer_info, lines_info) = (table(&customer), table(&lines));
+    assert_eq!(customer_info.object.comment.as_deref(), Some("customers"));
+    assert_eq!(customer_info.foreign_keys[0].referenced_table, customer);
+    assert_eq!(customer_info.foreign_keys[0].referenced_columns, ["ID"]);
+    assert_eq!(customer_info.indexes.len(), 3);
+    assert_eq!(
+        customer_info.indexes.iter().filter(|i| i.primary).count(),
+        1
+    );
+    // In the key's order, not the columns'.
+    assert_eq!(lines_info.primary_key, ["ORDER_ID", "N"]);
+    assert_eq!(lines_info.foreign_keys[0].columns, ["the customer"]);
+    assert_eq!(lines_info.constraints.len(), 3);
+    assert_eq!(table(&parts).object.kind, ObjectKind::PartitionedTable);
+    assert!(table(&lonely).constraints.is_empty());
+    // A schema that is not there has no tables, which is not "no batched read".
+    assert_eq!(conn.describe_tables("MISSING").await.unwrap(), Some(vec![]));
+
+    exec(conn, &format!("drop view {view}")).await;
+    drop_table(conn, &format!("\"{lines}\"")).await;
+    for table in [&lonely, &parts, &customer] {
+        drop_table(conn, table).await;
+    }
+}
+
 fn tcps(host_name: &str) -> Option<ConnectParams> {
     let (host, port) = addr("SPELAION_TEST_ORACLE_TCPS")?;
     let mut p = params(host_name.into(), 0);
