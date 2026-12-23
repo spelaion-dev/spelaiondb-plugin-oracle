@@ -247,7 +247,7 @@ fn describe(
     let mut indexes = by_first(rows(
         conn,
         &format!(
-            "select table_name, owner, index_name, uniqueness from all_indexes \
+            "select table_name, owner, index_name, uniqueness, join_index from all_indexes \
               where table_owner = :1{} and index_type not like 'LOB%' \
               order by table_name, index_name, owner",
             only("table_name")
@@ -268,6 +268,23 @@ fn describe(
             .entry((text(&row[0]), text(&row[1])))
             .or_default()
             .extend(row[2].clone());
+    }
+    // A bitmap join index is on one table and its columns are of others, in any schema, which is
+    // where `ALL_IND_COLUMNS` lists them: read by the index's name. They are few.
+    for index in indexes.values().flatten() {
+        if index[3].as_deref() == Some("YES") {
+            let (owner, index) = (text(&index[0]), text(&index[1]));
+            let columns = rows(
+                conn,
+                "select column_name from all_ind_columns \
+                  where index_owner = :1 and index_name = :2 order by column_position",
+                &[&owner, &index],
+            )?
+            .iter()
+            .map(|r| text(&r[0]))
+            .collect();
+            index_columns.insert((owner, index), columns);
+        }
     }
 
     Ok(objects

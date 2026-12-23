@@ -29,7 +29,8 @@ says only what is different in this repository.
     cannot differ (`tests/oracle.rs` compares them, and so does SpelaionDB's conformance set).
     Its queries read one view each: Oracle takes seconds to parse a join of `ALL_CONSTRAINTS` or
     `ALL_INDEXES` the first time, and a person waits for that on opening a table (SDB-770). Only
-    a schema's keys to other schemas use one.
+    a schema's keys to other schemas use one. A bitmap join index has its columns listed under
+    the joined tables, so they are read by the index's name.
 - `vendor/oracledb`: Oracle's driver (UPL-1.0 or Apache-2.0), the crates.io release as
   published in its first commit here, then patched. **`vendor/oracledb/PATCHED.md` lists each
   patch: read it before touching or upgrading the driver.** Every change there is marked in the

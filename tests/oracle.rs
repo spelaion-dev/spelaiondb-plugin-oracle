@@ -530,23 +530,24 @@ async fn the_explorer_reads_schemas_tables_keys_and_columns() {
 
 /// Every table of a schema in one table's catalog queries (SpelaionDB's SDB-220) is each table
 /// exactly as `describe_table` describes it: composite and
-/// self-referencing keys, unique, check and index names, a function's index, defaults, comments,
-/// a partitioned table, a table with no keys and names that need quoting. Views are not tables.
+/// self-referencing keys, unique, check and index names, a function's index, a bitmap join index,
+/// defaults, comments, a partitioned table, a table with no keys and names that need quoting. Views are not tables.
 #[tokio::test]
 async fn describe_tables_is_describe_table_for_every_table() {
     let Some(conn) = connect().await else { return };
     let conn = conn.as_ref();
     let suffix = std::process::id();
     let name = |n: &str| format!("SPELAION_ALL_{n}_{suffix}");
-    let (customer, lines, lonely, parts, view) = (
+    let (customer, sales, lines, lonely, parts, view) = (
         name("CUSTOMER"),
+        name("SALES"),
         format!("the lines_{suffix}"),
         name("LONELY"),
         name("PARTS"),
         name("VIEW"),
     );
     drop_table(conn, &format!("\"{lines}\"")).await;
-    for table in [&lonely, &parts, &customer] {
+    for table in [&lonely, &parts, &sales, &customer] {
         drop_table(conn, table).await;
     }
     for sql in [
@@ -564,6 +565,11 @@ async fn describe_tables_is_describe_table_for_every_table() {
              total number(12,2) not null, primary key (order_id, n), unique (\"the customer\", n), \
              foreign key (\"the customer\") references {customer} (id), check (total >= 0))"
         ),
+        format!("create table {sales} (customer_id number(9))"),
+        format!(
+            "create bitmap index {sales}_bj on {sales} (c.referrer, c.email) \
+             from {sales} s, {customer} c where s.customer_id = c.id"
+        ),
         format!("create table {lonely} (note clob)"),
         format!(
             "create table {parts} (id number(9)) partition by range (id) \
@@ -577,7 +583,7 @@ async fn describe_tables_is_describe_table_for_every_table() {
     let all = all.expect("every table at once");
     assert!(all.iter().all(|t| t.object.name != view));
     let table = |n: &str| all.iter().find(|t| t.object.name == n).expect("listed");
-    for name in [&customer, &lines, &lonely, &parts] {
+    for name in [&customer, &sales, &lines, &lonely, &parts] {
         let one = conn.describe_table("SPELAION", name).await.unwrap();
         assert_eq!(*table(name), one);
     }
@@ -593,6 +599,13 @@ async fn describe_tables_is_describe_table_for_every_table() {
         customer_info.indexes.iter().filter(|i| i.primary).count(),
         1
     );
+    // A bitmap join index is on one table and its columns are another's.
+    assert_eq!(table(&sales).indexes.len(), 1);
+    assert!(
+        table(&sales).indexes[0]
+            .definition
+            .ends_with("(\"REFERRER\", \"EMAIL\")")
+    );
     // In the key's order, not the columns'.
     assert_eq!(lines_info.primary_key, ["ORDER_ID", "N"]);
     assert_eq!(lines_info.foreign_keys[0].columns, ["the customer"]);
@@ -604,14 +617,14 @@ async fn describe_tables_is_describe_table_for_every_table() {
 
     exec(conn, &format!("drop view {view}")).await;
     drop_table(conn, &format!("\"{lines}\"")).await;
-    for table in [&lonely, &parts, &customer] {
+    for table in [&lonely, &parts, &sales, &customer] {
         drop_table(conn, table).await;
     }
 }
 
 /// Foreign keys to another schema's tables, read on another path than those of their own schema:
-/// two tables with the same key, a composite one in its own order, and an index another user
-/// made. One table and the whole schema say the same.
+/// two tables with the same key, a composite one in its own order, an index another user made,
+/// and a bitmap join index with a column of each schema. One table and the whole schema say the same.
 #[tokio::test]
 async fn keys_to_another_schema_are_read_by_table_and_by_schema() {
     let Some((host, port)) = addr("SPELAION_TEST_ORACLE") else {
@@ -641,7 +654,7 @@ async fn keys_to_another_schema_are_read_by_table_and_by_schema() {
             "create table {other}.place (city number(9), country number(9), code number(9) unique, \
              constraint place_pk primary key (country, city)) tablespace system"
         ),
-        format!("grant select, references on {other}.place to spelaion"),
+        format!("grant select, references, index on {other}.place to spelaion"),
     ] {
         exec(admin, &sql).await;
     }
@@ -656,6 +669,11 @@ async fn keys_to_another_schema_are_read_by_table_and_by_schema() {
             "create table {notes} (country number(9), city number(9), order_id number(9) \
              references {orders} (id), constraint {notes}_fk foreign key (country, city) \
              references {other}.place (country, city))"
+        ),
+        format!(
+            "create bitmap index {notes}_bj on {notes} (p.code, o.id) \
+             from {notes} n, {other}.place p, {orders} o \
+             where n.country = p.country and n.city = p.city and n.order_id = o.id"
         ),
     ] {
         exec(conn, &sql).await;
@@ -688,12 +706,14 @@ async fn keys_to_another_schema_are_read_by_table_and_by_schema() {
                 || (k.referenced_table == orders && k.referenced_columns == ["ID"])
         }));
         if *name == notes {
-            assert_eq!(one.indexes.len(), 1);
-            assert!(
-                one.indexes[0]
-                    .definition
-                    .ends_with("(\"CITY\", \"COUNTRY\")")
-            );
+            assert_eq!(one.indexes.len(), 2);
+            for (index, columns) in [
+                ("FAR_IX".to_string(), "(\"CITY\", \"COUNTRY\")"),
+                (format!("{notes}_BJ"), "(\"CODE\", \"ID\")"),
+            ] {
+                let index = one.indexes.iter().find(|i| i.name == index);
+                assert!(index.expect("listed").definition.ends_with(columns));
+            }
         }
     }
 
